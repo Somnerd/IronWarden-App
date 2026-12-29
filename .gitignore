@@ -1,0 +1,66 @@
+# Core fetch cache & build artifacts
+.core-cache/
+build/
+target/
+dist/
+out/
+
+# Flutter / Dart
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+**/build/
+**/.dart_tool/
+flutter/ios/Pods/
+flutter/ios/.symlinks/
+flutter/ios/Flutter/Flutter.framework
+flutter/ios/Flutter/Flutter.podspec
+flutter/macos/Pods/
+flutter/macos/Flutter/ephemeral/
+flutter/linux/flutter/ephemeral/
+flutter/windows/flutter/ephemeral/
+flutter/android/.gradle/
+flutter/android/local.properties
+flutter/android/captures/
+flutter/android/app/debug/
+flutter/android/app/profile/
+flutter/android/app/release/
+
+# Native binaries & packages (NEVER commit)
+*.so
+*.dll
+*.dylib
+*.exe
+*.apk
+*.aab
+*.ipa
+*.dmg
+*.AppImage
+*.zip
+*.tar.gz
+*.tgz
+
+# Secrets & signing keys (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+key.properties
+**/key.properties
+.env
+.env.*
+!.env.example
+managed_bootstrap.json
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
