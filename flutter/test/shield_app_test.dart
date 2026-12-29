@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ironwarden_app/data/repositories/shield_repository.dart';
+import 'package:ironwarden_app/data/services/desktop_autowire_io.dart';
 import 'package:ironwarden_app/data/services/desktop_autowire_service.dart';
 import 'package:ironwarden_app/data/services/desktop_tray_service.dart';
 import 'package:ironwarden_app/data/services/keystore_secret_service.dart';
@@ -470,6 +472,41 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('SHIELD PAUSED'), findsOneWidget);
       expect(tray.lastState?.shieldRunning, isFalse);
+    },
+  );
+
+  test(
+    'discoverFirefoxProfileDirsFromRoots finds classic and MSIX profiles and skips non-profiles',
+    () async {
+      final tmp = await Directory.systemTemp.createTemp('iw_ff_roots_test_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final sep = Platform.pathSeparator;
+
+      final classicRoot = Directory('${tmp.path}${sep}classic');
+      final classicProfile = Directory('${classicRoot.path}${sep}abc.default-release')
+        ..createSync(recursive: true);
+      File('${classicProfile.path}${sep}prefs.js').writeAsStringSync('');
+      Directory('${classicRoot.path}${sep}Crash Reports')
+          .createSync(recursive: true);
+
+      final msixRoot = Directory(
+        '${tmp.path}${sep}Packages${sep}Mozilla.Firefox_n80bbvh6b1yt2${sep}LocalCache${sep}Roaming${sep}Mozilla${sep}Firefox${sep}Profiles',
+      );
+      final msixProfile = Directory('${msixRoot.path}${sep}ojj6k7ip.default-release')
+        ..createSync(recursive: true);
+      File('${msixProfile.path}${sep}prefs.js').writeAsStringSync('');
+      Directory('${msixRoot.path}${sep}Pending Pings')
+          .createSync(recursive: true);
+
+      final missingRoot = Directory('${tmp.path}${sep}does_not_exist');
+
+      final found = IoDesktopAutoWireService.discoverFirefoxProfileDirsFromRoots(
+        [classicRoot, msixRoot, missingRoot],
+      );
+      final paths = found.map((d) => d.path).toList();
+      expect(paths, contains(classicProfile.path));
+      expect(paths, contains(msixProfile.path));
+      expect(paths.length, 2);
     },
   );
 }

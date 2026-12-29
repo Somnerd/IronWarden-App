@@ -199,7 +199,7 @@ class ShieldRepository {
         pacUrl: effectiveSnapshot.pacUrl,
         caCertPath: effectiveSnapshot.caCertPath,
       );
-      if (autoEnableWindowsProxy &&
+      if ((autoEnableWindowsProxy || winProxy.systemProxyEnabled) &&
           winProxy.supported &&
           winProxy.caTrusted &&
           effectiveSnapshot.pacUrl != null) {

@@ -362,42 +362,95 @@ X-GNOME-Autostart-enabled=true
     return isLaunchAtLoginEnabled();
   }
 
-  Directory? _firefoxProfilesRoot() {
+  List<Directory> _firefoxProfilesRoots() {
+    final sep = Platform.pathSeparator;
+    final roots = <Directory>[];
     if (Platform.isWindows) {
       final appData = Platform.environment['APPDATA'] ?? '';
-      if (appData.isEmpty) return null;
-      return Directory(
-        '$appData${Platform.pathSeparator}Mozilla${Platform.pathSeparator}Firefox${Platform.pathSeparator}Profiles',
+      if (appData.isNotEmpty) {
+        roots.add(Directory('$appData${sep}Mozilla${sep}Firefox${sep}Profiles'));
+      }
+      // Microsoft Store (MSIX) Firefox stores its virtualized profile under LocalCache.
+      final localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
+      if (localAppData.isNotEmpty) {
+        final pkgsDir = Directory('$localAppData${sep}Packages');
+        if (pkgsDir.existsSync()) {
+          try {
+            for (final entity in pkgsDir.listSync()) {
+              if (entity is! Directory) continue;
+              final name = entity.path
+                  .split(sep)
+                  .where((segment) => segment.isNotEmpty)
+                  .lastOrNull;
+              if (name != null &&
+                  name.toLowerCase().startsWith('mozilla.firefox')) {
+                roots.add(
+                  Directory(
+                    '${entity.path}${sep}LocalCache${sep}Roaming${sep}Mozilla${sep}Firefox${sep}Profiles',
+                  ),
+                );
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      return roots;
+    }
+    final home = _homeDir();
+    if (home.isEmpty) return roots;
+    if (Platform.isMacOS) {
+      roots.add(Directory('$home/Library/Application Support/Firefox/Profiles'));
+    } else if (Platform.isLinux) {
+      roots.add(Directory('$home/.mozilla/firefox'));
+      roots.add(Directory('$home/snap/firefox/common/.mozilla/firefox'));
+      roots.add(
+        Directory('$home/.var/app/org.mozilla.firefox/.mozilla/firefox'),
       );
     }
-    if (Platform.isMacOS) {
-      final home = _homeDir();
-      if (home.isEmpty) return null;
-      return Directory('$home/Library/Application Support/Firefox/Profiles');
-    }
-    if (Platform.isLinux) {
-      final home = _homeDir();
-      if (home.isEmpty) return null;
-      return Directory('$home/.mozilla/firefox');
-    }
-    return null;
+    return roots;
   }
 
-  List<Directory> _listFirefoxProfileDirs() {
-    final profilesRoot = _firefoxProfilesRoot();
-    if (profilesRoot == null || !profilesRoot.existsSync()) return const [];
+  /// Discovers real Firefox profile directories across classic, MSIX, Snap, and Flatpak roots,
+  /// skipping sibling metadata folders such as `Crash Reports` or `Pending Pings`.
+  static List<Directory> discoverFirefoxProfileDirsFromRoots(
+    Iterable<Directory> roots, {
+    bool requireProfileMarker = true,
+  }) {
+    final sep = Platform.pathSeparator;
+    final seen = <String>{};
     final dirs = <Directory>[];
-    for (final entity in profilesRoot.listSync()) {
-      if (entity is! Directory) continue;
-      if (Platform.isLinux) {
-        final prefs = File('${entity.path}/prefs.js');
-        final certDb = File('${entity.path}/cert9.db');
-        if (!prefs.existsSync() && !certDb.existsSync()) continue;
+    for (final root in roots) {
+      if (!root.existsSync()) continue;
+      List<FileSystemEntity> entries;
+      try {
+        entries = root.listSync();
+      } catch (_) {
+        continue;
       }
-      dirs.add(entity);
+      for (final entity in entries) {
+        if (entity is! Directory) continue;
+        final normalizedPath = entity.path.toLowerCase();
+        if (!seen.add(normalizedPath)) continue;
+        final name = entity.path
+            .split(sep)
+            .where((segment) => segment.isNotEmpty)
+            .lastOrNull
+            ?.toLowerCase();
+        final hasMarker = File('${entity.path}${sep}prefs.js').existsSync() ||
+            File('${entity.path}${sep}times.json').existsSync() ||
+            File('${entity.path}${sep}cert9.db').existsSync() ||
+            (name != null &&
+                (name.endsWith('.default') ||
+                    name.endsWith('.default-release')));
+        if (requireProfileMarker && !hasMarker) continue;
+        dirs.add(entity);
+      }
     }
     return dirs;
   }
+
+  List<Directory> _listFirefoxProfileDirs() =>
+      discoverFirefoxProfileDirsFromRoots(_firefoxProfilesRoots());
 
   /// Configures Mozilla Firefox profiles (`user.js`) to trust the OS Root CA store
   /// (`security.enterprise_roots.enabled = true`) and respect the OS PAC proxy
