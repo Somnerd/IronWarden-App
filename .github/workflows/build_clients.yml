@@ -1,0 +1,245 @@
+name: Build & Test IronWarden Clients (Linux, macOS Universal, Windows, Browser Extension)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - dev
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze-and-test:
+    name: Flutter Analyze, Tests & Browser Extension Zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout IronWarden-App
+        uses: actions/checkout@v4
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
+
+      - name: Flutter pub get, analyze & test
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Package Browser Extension Zip
+        run: |
+          zip -r "${GITHUB_WORKSPACE}/ironwarden-browser-extension-v1.4.0.zip" browser-extension -x "*.DS_Store"
+          sha256sum "${GITHUB_WORKSPACE}/ironwarden-browser-extension-v1.4.0.zip"
+
+      - name: Upload Browser Extension Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwarden-browser-extension
+          path: ironwarden-browser-extension-v1.4.0.zip
+          retention-days: 30
+
+  build-linux-x64:
+    name: Linux x64 Desktop Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout IronWarden-App
+        uses: actions/checkout@v4
+
+      - name: Install Linux Flutter desktop & tray/keyring dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev \
+            libayatana-appindicator3-dev libsecret-1-dev libjsoncpp-dev
+
+      - name: Setup Rust toolchain (stable)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
+          rustc --version
+
+      - name: Fetch pinned IronWarden Core
+        run: |
+          chmod +x scripts/ensure_core.sh
+          CORE_ROOT="$(./scripts/ensure_core.sh)"
+          echo "CORE_ROOT=${CORE_ROOT}" >> "$GITHUB_ENV"
+          echo "Fetched Core at: ${CORE_ROOT}"
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .core-cache/IronWarden/target/
+          key: linux-x64-core-${{ hashFiles('.core-version') }}
+          restore-keys: |
+            linux-x64-core-
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
+
+      - name: Build IronWarden Linux x64 Bundle & Tarball
+        run: |
+          chmod +x flutter/scripts/build_linux_x64.sh
+          IRONWARDEN_CORE_DIR="${CORE_ROOT}" ./flutter/scripts/build_linux_x64.sh "${GITHUB_WORKSPACE}/ironwarden-v1.4.0-linux-x64.tar.gz"
+
+      - name: Upload Linux x64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwarden-linux-x64
+          path: ironwarden-v1.4.0-linux-x64.tar.gz
+          retention-days: 30
+
+  build-macos-universal:
+    name: macOS Universal (Intel x86_64 + Apple Silicon arm64) .app Bundle
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout IronWarden-App
+        uses: actions/checkout@v4
+
+      - name: Verify macOS build host
+        run: uname -m
+
+      - name: Setup Rust toolchain (x86_64 + aarch64 Apple Darwin)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          rustc --version
+
+      - name: Fetch pinned IronWarden Core
+        run: |
+          chmod +x scripts/ensure_core.sh
+          CORE_ROOT="$(./scripts/ensure_core.sh)"
+          echo "CORE_ROOT=${CORE_ROOT}" >> "$GITHUB_ENV"
+          echo "Fetched Core at: ${CORE_ROOT}"
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .core-cache/IronWarden/target/
+          key: macos-universal-core-${{ hashFiles('.core-version') }}
+          restore-keys: |
+            macos-universal-core-
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
+
+      - name: Build IronWarden Universal macOS .app & Zip
+        run: |
+          chmod +x flutter/scripts/build_macos_universal.sh
+          IRONWARDEN_CORE_DIR="${CORE_ROOT}" ./flutter/scripts/build_macos_universal.sh "${GITHUB_WORKSPACE}/ironwarden-v1.4.0-macos-universal.zip"
+
+      - name: Upload Universal macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwarden-macos-universal
+          path: ironwarden-v1.4.0-macos-universal.zip
+          retention-days: 30
+
+  build-windows-x64:
+    name: Windows x64 Desktop Bundle
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout IronWarden-App
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+
+      - name: Fetch pinned IronWarden Core
+        shell: pwsh
+        run: |
+          $coreRoot = (& .\scripts\ensure_core.ps1 | Select-Object -Last 1).Trim()
+          "CORE_ROOT=$coreRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Fetched Core at: $coreRoot"
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .core-cache/IronWarden/target/
+          key: windows-x64-core-${{ hashFiles('.core-version') }}
+          restore-keys: |
+            windows-x64-core-
+
+      - name: Install Flutter SDK (stable)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$env:USERPROFILE\flutter"
+          "$env:USERPROFILE\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:USERPROFILE\flutter\bin\flutter.bat" --version
+
+      - name: Build Rust iw_ffi DLL & Flutter Windows Release
+        shell: pwsh
+        run: |
+          .\flutter\scripts\build_native.ps1 -Target windows -CoreRoot $env:CORE_ROOT
+          Set-Location flutter
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+          Copy-Item "$env:CORE_ROOT\target\x86_64-pc-windows-msvc\release\ironwarden_ffi.dll" "build\windows\x64\runner\Release\ironwarden_ffi.dll" -Force
+
+      - name: Package Windows x64 Zip
+        shell: pwsh
+        run: |
+          $releaseDir = "flutter\build\windows\x64\runner\Release"
+          $outZip = Join-Path $env:GITHUB_WORKSPACE "ironwarden-v1.4.0-windows-x64.zip"
+          if (Test-Path $outZip) { Remove-Item $outZip -Force }
+          $stageParent = Join-Path $env:RUNNER_TEMP "iw_win_stage"
+          $stageDir = Join-Path $stageParent "ironwarden-v1.4.0-windows-x64"
+          if (Test-Path $stageParent) { Remove-Item $stageParent -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "$releaseDir\*" $stageDir -Recurse -Force
+          Compress-Archive -Path $stageDir -DestinationPath $outZip -Force
+          Get-FileHash $outZip -Algorithm SHA256
+
+      - name: Upload Windows x64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwarden-windows-x64
+          path: ironwarden-v1.4.0-windows-x64.zip
+          retention-days: 30
