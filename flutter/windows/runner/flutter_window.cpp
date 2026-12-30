@@ -1,10 +1,13 @@
-#include "flutter_window.h"
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wininet.h>
 #include <iphlpapi.h>
+
+#include "flutter_window.h"
 
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
@@ -13,9 +16,11 @@
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
