@@ -509,4 +509,197 @@ void main() {
       expect(paths.length, 2);
     },
   );
+
+  test(
+    'isIronWardenLoopbackPacUrl matches plain and cache-busted loopback PAC URLs only',
+    () {
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://127.0.0.1:8081/proxy.pac',
+        ),
+        isTrue,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://127.0.0.1:8081/proxy.pac?v=1767090000',
+        ),
+        isTrue,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'HTTP://127.0.0.1:18080/PROXY.PAC?v=42&foo=bar',
+        ),
+        isTrue,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://example.com:8081/proxy.pac',
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://127.0.0.1:8081/other.pac',
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://127.0.0.1:8081/proxy.pac/extra',
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'http://127.0.0.1:/proxy.pac',
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(
+          'https://127.0.0.1:8081/proxy.pac',
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(null),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(''),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'buildCacheBustedPacUrl appends ?v= or replaces existing query string',
+    () {
+      expect(
+        IoDesktopAutoWireService.buildCacheBustedPacUrl(
+          'http://127.0.0.1:8081/proxy.pac',
+          versionToken: 1767090000,
+        ),
+        'http://127.0.0.1:8081/proxy.pac?v=1767090000',
+      );
+      expect(
+        IoDesktopAutoWireService.buildCacheBustedPacUrl(
+          'http://127.0.0.1:8081/proxy.pac?v=111&old=1',
+          versionToken: 222,
+        ),
+        'http://127.0.0.1:8081/proxy.pac?v=222',
+      );
+      final dynamicUrl = IoDesktopAutoWireService.buildCacheBustedPacUrl(
+        'http://127.0.0.1:8081/proxy.pac',
+      );
+      expect(
+        IoDesktopAutoWireService.isIronWardenLoopbackPacUrl(dynamicUrl),
+        isTrue,
+      );
+      expect(dynamicUrl, contains('?v='));
+    },
+  );
+
+  test(
+    'firefoxNeedsOneTimeRestart checks explicit prefs.js overrides and Linux cert9.db',
+    () async {
+      final tmp = await Directory.systemTemp.createTemp('iw_ff_restart_test_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final sep = Platform.pathSeparator;
+
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          const [],
+          isLinux: false,
+        ),
+        isFalse,
+      );
+
+      final defaultProf = Directory('${tmp.path}${sep}default')..createSync();
+      File('${defaultProf.path}${sep}prefs.js').writeAsStringSync(
+        'user_pref("browser.startup.homepage", "about:home");\n'
+        'user_pref("network.proxy.type", 5);\n',
+      );
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          [defaultProf],
+          isLinux: false,
+        ),
+        isFalse,
+      );
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          [defaultProf],
+          isLinux: true,
+        ),
+        isTrue,
+      );
+      File('${defaultProf.path}${sep}cert9.db').writeAsStringSync('');
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          [defaultProf],
+          isLinux: true,
+        ),
+        isFalse,
+      );
+
+      final disabledRootsProf = Directory('${tmp.path}${sep}no_roots')
+        ..createSync();
+      File('${disabledRootsProf.path}${sep}prefs.js').writeAsStringSync(
+        'user_pref("security.enterprise_roots.enabled", false);\n',
+      );
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          [disabledRootsProf],
+          isLinux: false,
+        ),
+        isTrue,
+      );
+
+      final directProxyProf = Directory('${tmp.path}${sep}direct_proxy')
+        ..createSync();
+      File('${directProxyProf.path}${sep}prefs.js').writeAsStringSync(
+        'user_pref("network.proxy.type", 0);\n',
+      );
+      expect(
+        IoDesktopAutoWireService.firefoxNeedsOneTimeRestart(
+          [directProxyProf],
+          isLinux: false,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'writePersistentFirefoxUserJs writes managed trust & instant PAC prefs idempotently',
+    () async {
+      final tmp = await Directory.systemTemp.createTemp('iw_ff_userjs_test_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final sep = Platform.pathSeparator;
+      final prof = Directory('${tmp.path}${sep}prof')..createSync();
+      final userJs = File('${prof.path}${sep}user.js');
+      userJs.writeAsStringSync('user_pref("custom.pref", true);\n');
+
+      final first =
+          await IoDesktopAutoWireService.writePersistentFirefoxUserJs([prof]);
+      expect(first, 1);
+      final content = userJs.readAsStringSync();
+      expect(content, contains('user_pref("custom.pref", true);'));
+      expect(
+        content,
+        contains('user_pref("security.enterprise_roots.enabled", true);'),
+      );
+      expect(content, contains('user_pref("network.proxy.type", 5);'));
+      expect(
+        content,
+        contains('user_pref("network.proxy.reload_pac_delay", 0);'),
+      );
+
+      final second =
+          await IoDesktopAutoWireService.writePersistentFirefoxUserJs([prof]);
+      expect(second, 0);
+      expect(userJs.readAsStringSync(), content);
+    },
+  );
 }

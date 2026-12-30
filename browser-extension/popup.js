@@ -44,7 +44,14 @@ async function refreshStatus() {
       presetSelect.title = "";
     }
 
-    feedback.textContent = `Connected to IronWarden v${res.data.version || "1.4.0"} on 127.0.0.1:${portInput.value}`;
+    let message = `Connected to IronWarden v${res.data.version || "1.4.0"} on 127.0.0.1:${portInput.value}`;
+    if (enabledToggle.checked) {
+      const hot = await sendMsg({ type: "IW_HOT_INJECT" });
+      if (hot?.ok && hot.hooked_tabs > 0) {
+        message += ` • ${hot.hooked_tabs} open AI tab(s) hooked live`;
+      }
+    }
+    feedback.textContent = message;
     feedback.style.color = "#34d399";
   } else {
     statusBadge.textContent = "DISCONNECTED";

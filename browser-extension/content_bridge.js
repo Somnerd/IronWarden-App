@@ -1,4 +1,7 @@
 (() => {
+  if (window.__IRONWARDEN_BRIDGE_HOOKED__) return;
+  window.__IRONWARDEN_BRIDGE_HOOKED__ = true;
+
   const PAGE_TO_EXT = "__IRONWARDEN_PAGE_TO_EXT__";
   const EXT_TO_PAGE = "__IRONWARDEN_EXT_TO_PAGE__";
 

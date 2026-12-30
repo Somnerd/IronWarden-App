@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/services.dart';
 import '../../domain/models/shield_models.dart';
 import 'desktop_autowire_service.dart';
 
@@ -7,12 +9,61 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
   static const _localCaCn = 'IronWarden Local Privacy Shield CA';
   static const _inetSettingsKey =
       r'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings';
+  static const _ffEnterpriseRootsPolicyKey =
+      r'HKCU\Software\Policies\Mozilla\Firefox\Certificates';
   static const _runKey =
       r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
   static const _runValueName = 'IronWarden';
   static const _macLaunchAgentLabel = 'dev.ironwarden.app';
   static const _ffMarkerStart = '// IRONWARDEN_MANAGED_START';
   static const _ffMarkerEnd = '// IRONWARDEN_MANAGED_END';
+  static const _winProxyChannel = MethodChannel('dev.ironwarden.app/win_proxy');
+  static const _defaultWinProxyDirectFlag = 1; // PROXY_TYPE_DIRECT
+  static const _coreAiDomains = <String>[
+    'chatgpt.com',
+    'api.openai.com',
+    'claude.ai',
+    'api.anthropic.com',
+    'gemini.google.com',
+    'geminiweb-pa.clients6.google.com',
+    'alkalimakersuite-pa.clients6.google.com',
+    'aistudio.google.com',
+    'notebooklm.google.com',
+    'generativelanguage.googleapis.com',
+    'openrouter.ai',
+    'copilot.microsoft.com',
+    'perplexity.ai',
+    'api.mistral.ai',
+    'chat.deepseek.com',
+    'api.deepseek.com',
+    'grok.com',
+    'api.x.ai',
+  ];
+
+  static final RegExp _loopbackPacRegex = RegExp(
+    r'^http://127\.0\.0\.1:\d+/proxy\.pac(\?.*)?$',
+    caseSensitive: false,
+  );
+  static final RegExp _ffEnterpriseRootsFalseRegex = RegExp(
+    r'user_pref\(\s*"security\.enterprise_roots\.enabled"\s*,\s*false\s*\)\s*;',
+  );
+  static final RegExp _ffProxyTypeOverrideRegex = RegExp(
+    r'user_pref\(\s*"network\.proxy\.type"\s*,\s*([0-4])\s*\)\s*;',
+  );
+
+  /// Matches `http://127.0.0.1:<port>/proxy.pac` with or without `?v=...` query params.
+  static bool isIronWardenLoopbackPacUrl(String? raw) {
+    if (raw == null || raw.isEmpty) return false;
+    return _loopbackPacRegex.hasMatch(raw.trim());
+  }
+
+  /// Strips any existing query string from [pacUrl] and appends `?v=<versionToken>`.
+  static String buildCacheBustedPacUrl(String pacUrl, {int? versionToken}) {
+    final qIdx = pacUrl.indexOf('?');
+    final base = qIdx == -1 ? pacUrl : pacUrl.substring(0, qIdx);
+    final token = versionToken ?? DateTime.now().millisecondsSinceEpoch;
+    return '$base?v=$token';
+  }
 
   @override
   bool get isSupported =>
@@ -41,6 +92,12 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
 
   File _activeEnvFile(String home) =>
       File('$home${Platform.pathSeparator}.ironwarden${Platform.pathSeparator}active_env.json');
+
+  File _activeEnvShFile(String home) =>
+      File('$home${Platform.pathSeparator}.ironwarden${Platform.pathSeparator}active_env.sh');
+
+  File _activeEnvPs1File(String home) =>
+      File('$home${Platform.pathSeparator}.ironwarden${Platform.pathSeparator}active_env.ps1');
 
   File _winProxyBackupFile(String home) => File(
       '$home${Platform.pathSeparator}.ironwarden${Platform.pathSeparator}win_proxy_backup.json');
@@ -86,12 +143,33 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
         'port': port,
       }),
     );
+    final shToken = localToken.replaceAll("'", r"'\''");
+    await _activeEnvShFile(home).writeAsString(
+      [
+        "export OPENAI_BASE_URL='http://127.0.0.1:$port/v1'",
+        "export OPENAI_API_KEY='$shToken'",
+        "export ANTHROPIC_BASE_URL='http://127.0.0.1:$port'",
+        "export ANTHROPIC_API_KEY='$shToken'",
+        '',
+      ].join('\n'),
+    );
+    final psToken = localToken.replaceAll("'", "''");
+    await _activeEnvPs1File(home).writeAsString(
+      [
+        "\$env:OPENAI_BASE_URL = 'http://127.0.0.1:$port/v1'",
+        "\$env:OPENAI_API_KEY = '$psToken'",
+        "\$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:$port'",
+        "\$env:ANTHROPIC_API_KEY = '$psToken'",
+        '',
+      ].join('\n'),
+    );
     statuses.add(
       AutoWireStatus(
         targetName: 'IronWarden Local Endpoint',
         detected: true,
         wired: true,
-        detail: 'http://127.0.0.1:$port/v1 saved to ~/.ironwarden/active_env.json',
+        detail:
+            'http://127.0.0.1:$port/v1 saved to ~/.ironwarden/active_env.{json,sh,ps1}',
       ),
     );
 
@@ -177,6 +255,14 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
     if (envFile.existsSync()) {
       await envFile.delete();
     }
+    final envShFile = _activeEnvShFile(home);
+    if (envShFile.existsSync()) {
+      await envShFile.delete();
+    }
+    final envPs1File = _activeEnvPs1File(home);
+    if (envPs1File.existsSync()) {
+      await envPs1File.delete();
+    }
 
     final continueFile = _continueConfigFile(home);
     final backupFile = File('${continueFile.path}.ironwarden.bak');
@@ -195,13 +281,10 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
 
     if (Platform.isWindows) {
       await _restoreWindowsPacProxy(home);
-      await _syncFirefoxEnterpriseRoots(enable: false);
     } else if (Platform.isMacOS) {
       await _restoreMacOsPacProxy(home);
-      await _syncFirefoxEnterpriseRoots(enable: false);
     } else if (Platform.isLinux) {
       await _restoreLinuxPacProxy(home);
-      await _syncFirefoxEnterpriseRoots(enable: false);
     }
 
     return statuses;
@@ -221,35 +304,26 @@ class IoDesktopAutoWireService implements DesktopAutoWireService {
     try {
       if (Platform.isWindows) {
         final current = await _readCurrentAutoConfigUrl();
-        if (current != null &&
-            current.startsWith('http://127.0.0.1:') &&
-            current.endsWith('/proxy.pac')) {
+        if (isIronWardenLoopbackPacUrl(current)) {
           await _restoreWindowsPacProxy(home);
-          await _syncFirefoxEnterpriseRoots(enable: false);
         }
       } else if (Platform.isMacOS) {
         var stale = false;
         final services = await _listMacNetworkServices();
         for (final svc in services) {
           final cur = await _readMacServiceAutoProxy(svc);
-          if (cur.enabled &&
-              cur.url.startsWith('http://127.0.0.1:') &&
-              cur.url.endsWith('/proxy.pac')) {
+          if (cur.enabled && isIronWardenLoopbackPacUrl(cur.url)) {
             stale = true;
             break;
           }
         }
         if (stale) {
           await _restoreMacOsPacProxy(home);
-          await _syncFirefoxEnterpriseRoots(enable: false);
         }
       } else if (Platform.isLinux) {
         final cur = await _readLinuxGsettingsProxy();
-        if (cur.mode == 'auto' &&
-            cur.url.startsWith('http://127.0.0.1:') &&
-            cur.url.endsWith('/proxy.pac')) {
+        if (cur.mode == 'auto' && isIronWardenLoopbackPacUrl(cur.url)) {
           await _restoreLinuxPacProxy(home);
-          await _syncFirefoxEnterpriseRoots(enable: false);
         }
       }
     } catch (_) {
@@ -452,18 +526,18 @@ X-GNOME-Autostart-enabled=true
   List<Directory> _listFirefoxProfileDirs() =>
       discoverFirefoxProfileDirsFromRoots(_firefoxProfilesRoots());
 
-  /// Configures Mozilla Firefox profiles (`user.js`) to trust the OS Root CA store
-  /// (`security.enterprise_roots.enabled = true`) and respect the OS PAC proxy
-  /// (`network.proxy.type = 5`). Cleanly removes the managed block on disable.
-  Future<int> _syncFirefoxEnterpriseRoots({required bool enable}) async {
-    final profileDirs = _listFirefoxProfileDirs();
-    if (profileDirs.isEmpty) return 0;
-
-    var touched = 0;
+  /// Idempotently writes persistent Firefox Root CA trust and zero-delay PAC
+  /// reload preferences into `user.js` for each profile, skipping rewrites when
+  /// the file contents are already identical.
+  static Future<int> writePersistentFirefoxUserJs(
+    Iterable<Directory> profileDirs,
+  ) async {
+    var updatedCount = 0;
     final block = [
       _ffMarkerStart,
       'user_pref("security.enterprise_roots.enabled", true);',
       'user_pref("network.proxy.type", 5);',
+      'user_pref("network.proxy.reload_pac_delay", 0);',
       _ffMarkerEnd,
     ].join('\n');
 
@@ -475,27 +549,73 @@ X-GNOME-Autostart-enabled=true
     for (final entity in profileDirs) {
       final userJs = File('${entity.path}${Platform.pathSeparator}user.js');
       try {
-        var existing = userJs.existsSync() ? await userJs.readAsString() : '';
-        existing = existing.replaceAll(markerRegex, '').trimRight();
-        if (enable) {
-          final updated = existing.isEmpty ? '$block\n' : '$existing\n\n$block\n';
-          await userJs.writeAsString(updated);
-          touched++;
-        } else if (userJs.existsSync()) {
-          if (existing.isEmpty) {
-            await userJs.delete();
-          } else {
-            await userJs.writeAsString('$existing\n');
-          }
-          touched++;
+        final currentRaw =
+            userJs.existsSync() ? await userJs.readAsString() : '';
+        final stripped = currentRaw.replaceAll(markerRegex, '').trimRight();
+        final desired = stripped.isEmpty ? '$block\n' : '$stripped\n\n$block\n';
+        if (userJs.existsSync() && currentRaw == desired) {
+          continue;
+        }
+        await userJs.writeAsString(desired);
+        updatedCount++;
+      } catch (_) {}
+    }
+    return updatedCount;
+  }
+
+  /// Returns `true` only when a running Firefox profile needs a one-time
+  /// restart to pick up OS root trust or system PAC routing.
+  static bool firefoxNeedsOneTimeRestart(
+    Iterable<Directory> profileDirs, {
+    required bool isLinux,
+  }) {
+    if (profileDirs.isEmpty) return false;
+    final sep = Platform.pathSeparator;
+    for (final profile in profileDirs) {
+      if (isLinux && !File('${profile.path}${sep}cert9.db').existsSync()) {
+        return true;
+      }
+      final prefsFile = File('${profile.path}${sep}prefs.js');
+      if (!prefsFile.existsSync()) continue;
+      try {
+        final content = prefsFile.readAsStringSync();
+        if (_ffEnterpriseRootsFalseRegex.hasMatch(content) ||
+            _ffProxyTypeOverrideRegex.hasMatch(content)) {
+          return true;
         }
       } catch (_) {}
     }
-    return touched;
+    return false;
   }
 
-  Future<bool> _hasFirefoxProfiles() async =>
-      _listFirefoxProfileDirs().isNotEmpty;
+  /// Persists Mozilla Firefox trust (`security.enterprise_roots.enabled = true`),
+  /// system proxy mode (`network.proxy.type = 5`), and instant PAC reloads
+  /// (`network.proxy.reload_pac_delay = 0`) so Firefox never needs to be
+  /// restarted on subsequent shield toggles.
+  Future<int> _ensureFirefoxEnterpriseRootsPersisted() async {
+    final profileDirs = _listFirefoxProfileDirs();
+    final updated = await writePersistentFirefoxUserJs(profileDirs);
+    if (Platform.isWindows) {
+      try {
+        await Process.run(
+          'reg',
+          [
+            'add',
+            _ffEnterpriseRootsPolicyKey,
+            '/v',
+            'ImportEnterpriseRoots',
+            '/t',
+            'REG_DWORD',
+            '/d',
+            '1',
+            '/f',
+          ],
+          runInShell: false,
+        );
+      } catch (_) {}
+    }
+    return updated;
+  }
 
   String _linuxNssDbDir() => '${_homeDir()}/.pki/nssdb';
 
@@ -543,9 +663,7 @@ X-GNOME-Autostart-enabled=true
       } catch (_) {}
     }
     final cur = await _readLinuxGsettingsProxy();
-    if (cur.mode == 'auto' &&
-        cur.url.startsWith('http://127.0.0.1:') &&
-        cur.url.endsWith('/proxy.pac')) {
+    if (cur.mode == 'auto' && isIronWardenLoopbackPacUrl(cur.url)) {
       try {
         await Process.run(
           'gsettings',
@@ -645,9 +763,7 @@ X-GNOME-Autostart-enabled=true
     final services = await _listMacNetworkServices();
     for (final svc in services) {
       final cur = await _readMacServiceAutoProxy(svc);
-      if (cur.enabled &&
-          cur.url.startsWith('http://127.0.0.1:') &&
-          cur.url.endsWith('/proxy.pac')) {
+      if (cur.enabled && isIronWardenLoopbackPacUrl(cur.url)) {
         await Process.run(
           'networksetup',
           ['-setautoproxystate', svc, 'off'],
@@ -717,7 +833,29 @@ X-GNOME-Autostart-enabled=true
     return false;
   }
 
-  Future<String?> _readCurrentAutoConfigUrl() async {
+  Future<({int? flags, String? autoConfigUrl})> _queryWindowsPacState() async {
+    if (!Platform.isWindows) return (flags: null, autoConfigUrl: null);
+    try {
+      final res =
+          await _winProxyChannel.invokeMapMethod<dynamic, dynamic>('queryPacState');
+      if (res != null) {
+        final flags = (res['flags'] as num?)?.toInt();
+        final rawUrl = res['auto_config_url']?.toString().trim();
+        return (
+          flags: flags,
+          autoConfigUrl: (rawUrl == null || rawUrl.isEmpty) ? null : rawUrl,
+        );
+      }
+    } on MissingPluginException {
+      // Fall through to reg CLI fallback (e.g. headless unit tests).
+    } on PlatformException {
+      // Fall through to reg CLI fallback.
+    } catch (_) {}
+    final regUrl = await _readCurrentAutoConfigUrlViaReg();
+    return (flags: null, autoConfigUrl: regUrl);
+  }
+
+  Future<String?> _readCurrentAutoConfigUrlViaReg() async {
     if (!Platform.isWindows) return null;
     try {
       final res = await Process.run(
@@ -735,6 +873,40 @@ X-GNOME-Autostart-enabled=true
     }
   }
 
+  Future<String?> _readCurrentAutoConfigUrl() async {
+    final state = await _queryWindowsPacState();
+    return state.autoConfigUrl;
+  }
+
+  Future<void> _evictStaleAiSockets() async {
+    if (!Platform.isWindows) return;
+    try {
+      final ipv4s = <String>{};
+      await Future.wait(
+        _coreAiDomains.map((domain) async {
+          try {
+            final addrs = await InternetAddress.lookup(domain)
+                .timeout(const Duration(milliseconds: 1200));
+            for (final addr in addrs) {
+              if (addr.type == InternetAddressType.IPv4) {
+                ipv4s.add(addr.address);
+              }
+            }
+          } catch (_) {}
+        }),
+      );
+      if (ipv4s.isEmpty) return;
+      await _winProxyChannel.invokeMapMethod<dynamic, dynamic>(
+        'evictDirectAiSockets',
+        {'ipv4_list': ipv4s.toList(growable: false)},
+      );
+    } on MissingPluginException {
+      // Native channel unavailable.
+    } catch (_) {
+      // Best-effort stale socket eviction.
+    }
+  }
+
   Future<void> _notifyWinInetProxyChange() async {
     if (!Platform.isWindows) return;
     try {
@@ -744,7 +916,7 @@ X-GNOME-Autostart-enabled=true
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          r'Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class WinInet { [DllImport(\"wininet.dll\", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength); }"; [WinInet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null',
+          r'Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class WinInet { [DllImport(\"wininet.dll\", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength); }"; [WinInet]::InternetSetOption([IntPtr]::Zero, 95, [IntPtr]::Zero, 0) | Out-Null; [WinInet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null',
         ],
         runInShell: false,
       );
@@ -753,51 +925,135 @@ X-GNOME-Autostart-enabled=true
     }
   }
 
-  Future<void> _restoreWindowsPacProxy(String home) async {
+  Future<void> _enableWindowsPacProxy(String home, String pacUrl) async {
+    final currentState = await _queryWindowsPacState();
     final backupFile = _winProxyBackupFile(home);
-    final current = await _readCurrentAutoConfigUrl();
-    final isOurs = current != null &&
-        current.startsWith('http://127.0.0.1:') &&
-        current.endsWith('/proxy.pac');
+    final isOurs = isIronWardenLoopbackPacUrl(currentState.autoConfigUrl);
+    if (!backupFile.existsSync()) {
+      await backupFile.parent.create(recursive: true);
+      await backupFile.writeAsString(
+        jsonEncode({
+          'previous_auto_config_url':
+              isOurs ? '' : (currentState.autoConfigUrl ?? ''),
+          'previous_flags':
+              currentState.flags ?? _defaultWinProxyDirectFlag,
+        }),
+      );
+    }
 
-    if (backupFile.existsSync()) {
-      try {
-        final decoded =
-            jsonDecode(await backupFile.readAsString()) as Map<String, dynamic>;
-        final prior = decoded['previous_auto_config_url']?.toString();
-        if (prior != null && prior.isNotEmpty) {
-          await Process.run(
-            'reg',
-            [
-              'add',
-              _inetSettingsKey,
-              '/v',
-              'AutoConfigURL',
-              '/t',
-              'REG_SZ',
-              '/d',
-              prior,
-              '/f',
-            ],
-            runInShell: false,
-          );
-        } else {
-          await Process.run(
-            'reg',
-            ['delete', _inetSettingsKey, '/v', 'AutoConfigURL', '/f'],
-            runInShell: false,
-          );
-        }
-        await backupFile.delete();
-        await _notifyWinInetProxyChange();
-      } catch (_) {}
-    } else if (isOurs) {
+    var appliedViaChannel = false;
+    try {
+      final res = await _winProxyChannel.invokeMapMethod<dynamic, dynamic>(
+        'enablePacProxy',
+        {'pac_url': pacUrl},
+      );
+      appliedViaChannel = res != null && res['ok'] == true;
+    } on MissingPluginException {
+      appliedViaChannel = false;
+    } on PlatformException {
+      appliedViaChannel = false;
+    } catch (_) {
+      appliedViaChannel = false;
+    }
+
+    if (!appliedViaChannel) {
       await Process.run(
         'reg',
-        ['delete', _inetSettingsKey, '/v', 'AutoConfigURL', '/f'],
+        [
+          'add',
+          _inetSettingsKey,
+          '/v',
+          'AutoConfigURL',
+          '/t',
+          'REG_SZ',
+          '/d',
+          pacUrl,
+          '/f',
+        ],
         runInShell: false,
       );
       await _notifyWinInetProxyChange();
+    }
+
+    unawaited(_evictStaleAiSockets());
+  }
+
+  Future<void> _restoreWindowsPacProxy(String home) async {
+    final backupFile = _winProxyBackupFile(home);
+    final currentState = await _queryWindowsPacState();
+    final isOurs = isIronWardenLoopbackPacUrl(currentState.autoConfigUrl);
+
+    var hasBackup = false;
+    var priorUrl = '';
+    var priorFlags = currentState.flags ?? _defaultWinProxyDirectFlag;
+
+    if (backupFile.existsSync()) {
+      hasBackup = true;
+      try {
+        final decoded =
+            jsonDecode(await backupFile.readAsString()) as Map<String, dynamic>;
+        final rawPrior = decoded['previous_auto_config_url']?.toString() ?? '';
+        priorUrl = isIronWardenLoopbackPacUrl(rawPrior) ? '' : rawPrior;
+        final rawFlags = decoded['previous_flags'];
+        if (rawFlags is num) {
+          priorFlags = rawFlags.toInt();
+        }
+      } catch (_) {}
+    }
+
+    if (!hasBackup && !isOurs) {
+      return;
+    }
+
+    var restoredViaChannel = false;
+    try {
+      final res = await _winProxyChannel.invokeMapMethod<dynamic, dynamic>(
+        'disablePacProxy',
+        {
+          'previous_flags': priorFlags,
+          'previous_pac_url': priorUrl,
+        },
+      );
+      restoredViaChannel = res != null && res['ok'] == true;
+    } on MissingPluginException {
+      restoredViaChannel = false;
+    } on PlatformException {
+      restoredViaChannel = false;
+    } catch (_) {
+      restoredViaChannel = false;
+    }
+
+    if (!restoredViaChannel) {
+      if (priorUrl.isNotEmpty) {
+        await Process.run(
+          'reg',
+          [
+            'add',
+            _inetSettingsKey,
+            '/v',
+            'AutoConfigURL',
+            '/t',
+            'REG_SZ',
+            '/d',
+            priorUrl,
+            '/f',
+          ],
+          runInShell: false,
+        );
+      } else {
+        await Process.run(
+          'reg',
+          ['delete', _inetSettingsKey, '/v', 'AutoConfigURL', '/f'],
+          runInShell: false,
+        );
+      }
+      await _notifyWinInetProxyChange();
+    }
+
+    if (hasBackup && backupFile.existsSync()) {
+      try {
+        await backupFile.delete();
+      } catch (_) {}
     }
   }
 
@@ -819,16 +1075,12 @@ X-GNOME-Autostart-enabled=true
 
     if (Platform.isWindows) {
       currentPac = await _readCurrentAutoConfigUrl();
-      enabled = currentPac != null &&
-          currentPac.startsWith('http://127.0.0.1:') &&
-          currentPac.endsWith('/proxy.pac');
+      enabled = isIronWardenLoopbackPacUrl(currentPac);
     } else if (Platform.isMacOS) {
       final services = await _listMacNetworkServices();
       for (final svc in services) {
         final cur = await _readMacServiceAutoProxy(svc);
-        if (cur.enabled &&
-            cur.url.startsWith('http://127.0.0.1:') &&
-            cur.url.endsWith('/proxy.pac')) {
+        if (cur.enabled && isIronWardenLoopbackPacUrl(cur.url)) {
           enabled = true;
           currentPac = cur.url;
           break;
@@ -836,9 +1088,7 @@ X-GNOME-Autostart-enabled=true
       }
     } else if (Platform.isLinux) {
       final cur = await _readLinuxGsettingsProxy();
-      if (cur.mode == 'auto' &&
-          cur.url.startsWith('http://127.0.0.1:') &&
-          cur.url.endsWith('/proxy.pac')) {
+      if (cur.mode == 'auto' && isIronWardenLoopbackPacUrl(cur.url)) {
         enabled = true;
         currentPac = cur.url;
       }
@@ -847,10 +1097,10 @@ X-GNOME-Autostart-enabled=true
     final osLabel = Platform.isMacOS
         ? 'macOS'
         : (Platform.isLinux ? 'Linux' : 'Windows');
-    final hasFirefox = await _hasFirefoxProfiles();
-    final ffHint = hasFirefox
-        ? ' Firefox configured — restart Firefox once to apply Root CA & PAC.'
-        : '';
+    final ffNeedsRestart = firefoxNeedsOneTimeRestart(
+      _listFirefoxProfileDirs(),
+      isLinux: Platform.isLinux,
+    );
     return WindowsProxyState(
       supported: true,
       caTrusted: caTrusted,
@@ -858,7 +1108,9 @@ X-GNOME-Autostart-enabled=true
       pacUrl: pacUrl ?? currentPac,
       caCertPath: caCertPath,
       detail: enabled
-          ? 'Selective AI proxy active ($currentPac) — non-AI sites bypass directly.$ffHint'
+          ? (ffNeedsRestart
+              ? 'Selective AI proxy active ($currentPac) — non-AI sites bypass directly. Firefox configured — restart Firefox once to apply Root CA & PAC.'
+              : 'Selective AI proxy active ($currentPac) — zero-restart protection live; non-AI sites bypass directly.')
           : (caTrusted
               ? 'Local Root CA trusted. Flip $osLabel AI Proxy ON to route browser AI sites.'
               : 'Install the per-device Local Root CA once to enable transparent $osLabel AI proxy.'),
@@ -924,6 +1176,7 @@ X-GNOME-Autostart-enabled=true
           );
           if (ffRes.exitCode == 0) installedAny = true;
         }
+        await _ensureFirefoxEnterpriseRootsPersisted();
         final state = await inspectWindowsProxy(
           pacUrl: pacUrl,
           caCertPath: caCertPath,
@@ -960,6 +1213,7 @@ X-GNOME-Autostart-enabled=true
               ['-user', '-addstore', 'Root', caCertPath],
               runInShell: false,
             );
+      await _ensureFirefoxEnterpriseRootsPersisted();
       final state = await inspectWindowsProxy(
         pacUrl: pacUrl,
         caCertPath: caCertPath,
@@ -1009,7 +1263,6 @@ X-GNOME-Autostart-enabled=true
       } else if (Platform.isLinux) {
         await _restoreLinuxPacProxy(home);
       }
-      await _syncFirefoxEnterpriseRoots(enable: false);
       return inspectWindowsProxy(pacUrl: pacUrl, caCertPath: caCertPath);
     }
 
@@ -1026,13 +1279,14 @@ X-GNOME-Autostart-enabled=true
       );
     }
 
+    final effectivePacUrl = buildCacheBustedPacUrl(pacUrl);
+
     if (Platform.isLinux) {
       final cur = await _readLinuxGsettingsProxy();
       final backupFile = _linuxProxyBackupFile(home);
       if (!backupFile.existsSync()) {
         await backupFile.parent.create(recursive: true);
-        final isOurs = cur.url.startsWith('http://127.0.0.1:') &&
-            cur.url.endsWith('/proxy.pac');
+        final isOurs = isIronWardenLoopbackPacUrl(cur.url);
         await backupFile.writeAsString(
           jsonEncode({
             'mode': isOurs ? 'none' : cur.mode,
@@ -1042,7 +1296,7 @@ X-GNOME-Autostart-enabled=true
       }
       await Process.run(
         'gsettings',
-        ['set', 'org.gnome.system.proxy', 'autoconfig-url', pacUrl],
+        ['set', 'org.gnome.system.proxy', 'autoconfig-url', effectivePacUrl],
         runInShell: false,
       );
       await Process.run(
@@ -1050,8 +1304,11 @@ X-GNOME-Autostart-enabled=true
         ['set', 'org.gnome.system.proxy', 'mode', 'auto'],
         runInShell: false,
       );
-      await _syncFirefoxEnterpriseRoots(enable: true);
-      return inspectWindowsProxy(pacUrl: pacUrl, caCertPath: caCertPath);
+      await _ensureFirefoxEnterpriseRootsPersisted();
+      return inspectWindowsProxy(
+        pacUrl: effectivePacUrl,
+        caCertPath: caCertPath,
+      );
     }
 
     if (Platform.isMacOS) {
@@ -1062,8 +1319,7 @@ X-GNOME-Autostart-enabled=true
         final backupMap = <String, dynamic>{};
         for (final svc in services) {
           final cur = await _readMacServiceAutoProxy(svc);
-          final isOurs = cur.url.startsWith('http://127.0.0.1:') &&
-              cur.url.endsWith('/proxy.pac');
+          final isOurs = isIronWardenLoopbackPacUrl(cur.url);
           backupMap[svc] = {
             'url': isOurs ? '' : cur.url,
             'enabled': isOurs ? false : cur.enabled,
@@ -1074,7 +1330,7 @@ X-GNOME-Autostart-enabled=true
       for (final svc in services) {
         await Process.run(
           'networksetup',
-          ['-setautoproxyurl', svc, pacUrl],
+          ['-setautoproxyurl', svc, effectivePacUrl],
           runInShell: false,
         );
         await Process.run(
@@ -1083,40 +1339,19 @@ X-GNOME-Autostart-enabled=true
           runInShell: false,
         );
       }
-      await _syncFirefoxEnterpriseRoots(enable: true);
-      return inspectWindowsProxy(pacUrl: pacUrl, caCertPath: caCertPath);
-    }
-
-    final current = await _readCurrentAutoConfigUrl();
-    final backupFile = _winProxyBackupFile(home);
-    if (!backupFile.existsSync()) {
-      await backupFile.parent.create(recursive: true);
-      final isOurs = current != null &&
-          current.startsWith('http://127.0.0.1:') &&
-          current.endsWith('/proxy.pac');
-      await backupFile.writeAsString(
-        jsonEncode({'previous_auto_config_url': isOurs ? '' : (current ?? '')}),
+      await _ensureFirefoxEnterpriseRootsPersisted();
+      return inspectWindowsProxy(
+        pacUrl: effectivePacUrl,
+        caCertPath: caCertPath,
       );
     }
 
-    await Process.run(
-      'reg',
-      [
-        'add',
-        _inetSettingsKey,
-        '/v',
-        'AutoConfigURL',
-        '/t',
-        'REG_SZ',
-        '/d',
-        pacUrl,
-        '/f',
-      ],
-      runInShell: false,
+    await _enableWindowsPacProxy(home, effectivePacUrl);
+    await _ensureFirefoxEnterpriseRootsPersisted();
+    return inspectWindowsProxy(
+      pacUrl: effectivePacUrl,
+      caCertPath: caCertPath,
     );
-    await _notifyWinInetProxyChange();
-    await _syncFirefoxEnterpriseRoots(enable: true);
-    return inspectWindowsProxy(pacUrl: pacUrl, caCertPath: caCertPath);
   }
 }
 

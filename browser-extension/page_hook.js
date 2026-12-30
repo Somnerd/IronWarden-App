@@ -124,10 +124,66 @@
     return origBody.pipeThrough(transform);
   }
 
+  function getUrlHost(urlStr) {
+    try {
+      return new URL(String(urlStr || ""), location.href).hostname.toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isGoogleAiHost(host) {
+    if (!host) return false;
+    return (
+      host.includes("gemini.google.com") ||
+      host.includes("aistudio.google.com") ||
+      host.includes("notebooklm.google.com") ||
+      host.includes("geminiweb-pa.clients6.google.com") ||
+      host.includes("alkalimakersuite-pa.clients6.google.com") ||
+      host.includes("generativelanguage.googleapis.com")
+    );
+  }
+
+  function decodeUtf8Body(body) {
+    if (typeof body === "string") {
+      return { text: body, kind: "string" };
+    }
+    if (body instanceof ArrayBuffer) {
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(body));
+        return { text, kind: "arraybuffer" };
+      } catch (_) {
+        return null;
+      }
+    }
+    if (ArrayBuffer.isView(body)) {
+      try {
+        const bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        return { text, kind: "view" };
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function encodeBodyLikeOriginal(text, kind) {
+    if (kind === "string") return text;
+    const encoded = new TextEncoder().encode(text);
+    if (kind === "arraybuffer") {
+      return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+    }
+    return encoded;
+  }
+
   function isTargetPromptUrl(urlStr, method) {
     if (!method || method.toUpperCase() !== "POST") return false;
     const lower = String(urlStr || "").toLowerCase();
-    if (HOST.includes("chatgpt.com") || HOST.includes("chat.openai.com")) {
+    const targetHost = getUrlHost(urlStr);
+    const isHost = (h) => HOST.includes(h) || targetHost.includes(h);
+
+    if (isHost("chatgpt.com") || isHost("chat.openai.com")) {
       if (lower.includes("/sentinel/") || lower.includes("/lat/") || lower.includes("/ces/")) {
         return false;
       }
@@ -138,14 +194,34 @@
         lower.includes("/conversation")
       );
     }
-    if (HOST.includes("claude.ai")) {
+    if (isHost("claude.ai")) {
       return (
         lower.includes("/completion") ||
         lower.includes("/chat_conversations/") ||
         lower.includes("/append_message")
       );
     }
-    if (HOST.includes("gemini.google.com")) {
+    if (
+      isHost("geminiweb-pa.clients6.google.com") ||
+      isHost("alkalimakersuite-pa.clients6.google.com") ||
+      isHost("generativelanguage.googleapis.com")
+    ) {
+      if (lower.includes("cspreport") || lower.includes("/log")) return false;
+      return (
+        lower.includes("processsession") ||
+        lower.includes("streamgenerate") ||
+        lower.includes("generatecontent") ||
+        lower.includes("batchexecute") ||
+        lower.includes("/$rpc/") ||
+        lower.includes("/v1/") ||
+        lower.includes("/v1beta/")
+      );
+    }
+    if (
+      isHost("gemini.google.com") ||
+      isHost("aistudio.google.com") ||
+      isHost("notebooklm.google.com")
+    ) {
       if (lower.includes("cspreport") || lower.includes("/log")) return false;
       return (
         lower.includes("streamgenerate") ||
@@ -153,22 +229,34 @@
         lower.includes("batchexecute") ||
         lower.includes("processsession") ||
         lower.includes("/_/bardchatui/data/") ||
-        lower.includes("generatecontent")
+        lower.includes("generatecontent") ||
+        lower.includes("/$rpc/") ||
+        lower.includes("/v1/") ||
+        lower.includes("/v1beta/")
       );
     }
-    if (HOST.includes("grok.com")) {
+    if (isHost("openrouter.ai")) {
+      return (
+        lower.includes("/api/v1/chat/completions") ||
+        lower.includes("/api/frontend/") ||
+        lower.includes("/completions") ||
+        lower.includes("/chat") ||
+        lower.includes("/messages")
+      );
+    }
+    if (isHost("grok.com")) {
       return lower.includes("/rest/app-chat/") || lower.includes("/conversations") || lower.includes("/chat");
     }
-    if (HOST.includes("perplexity.ai")) {
+    if (isHost("perplexity.ai")) {
       return lower.includes("perplexity_ask") || lower.includes("/ask") || lower.includes("/chat");
     }
-    if (HOST.includes("deepseek.com") || HOST.includes("mistral.ai") || HOST.includes("qwen.ai")) {
+    if (isHost("deepseek.com") || isHost("mistral.ai") || isHost("qwen.ai")) {
       return lower.includes("/completion") || lower.includes("/chat") || lower.includes("/messages");
     }
-    if (HOST.includes("copilot.microsoft.com")) {
+    if (isHost("copilot.microsoft.com")) {
       return lower.includes("/c/api/") || lower.includes("/conversations") || lower.includes("/chat");
     }
-    if (HOST.includes("poe.com")) {
+    if (isHost("poe.com")) {
       return lower.includes("/api/gql_post") || lower.includes("/chat");
     }
     return false;
@@ -226,32 +314,97 @@
     return { val, count: 0 };
   }
 
-  async function scrubPayloadString(rawBody) {
+  async function scrubPayloadString(rawBody, urlStr) {
     if (typeof rawBody !== "string" || !rawBody.trim()) {
       return { body: rawBody, count: 0 };
     }
 
-    // 1. Gemini Web: StreamGenerate & batchexecute form-urlencoded f.req payloads
-    if (HOST.includes("gemini.google.com") && rawBody.includes("f.req=")) {
+    const targetHost = getUrlHost(urlStr);
+    const googleAi = isGoogleAiHost(HOST) || isGoogleAiHost(targetHost);
+
+    // 1. Google AI: StreamGenerate, batchexecute (f.req) & WebChannel (req0___data__, req*_...) form-urlencoded payloads
+    if (
+      googleAi &&
+      (rawBody.includes("f.req=") || rawBody.includes("___data__") || /(?:^|&)req\d+_/.test(rawBody))
+    ) {
       try {
         const params = new URLSearchParams(rawBody);
-        const freq = params.get("f.req");
-        if (freq) {
-          const outer = JSON.parse(freq);
-          const res = await scrubNestedGeminiValue(outer, 0);
-          if (res.count > 0) {
-            params.set("f.req", JSON.stringify(res.val));
-            return { body: params.toString(), count: res.count };
+        const nextEntries = [];
+        let totalCount = 0;
+        for (const [k, v] of params.entries()) {
+          if (k === "f.req" || k.endsWith("___data__") || /^req\d+_/.test(k)) {
+            const trimmed = v.trim();
+            if ((trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}"))) {
+              try {
+                const outer = JSON.parse(trimmed);
+                const res = await scrubNestedGeminiValue(outer, 0);
+                if (res.count > 0) {
+                  nextEntries.push([k, JSON.stringify(res.val)]);
+                  totalCount += res.count;
+                  continue;
+                }
+              } catch (_) {}
+            } else if (v) {
+              const res = await scrubNestedGeminiValue(v, 0);
+              if (res.count > 0) {
+                nextEntries.push([k, res.val]);
+                totalCount += res.count;
+                continue;
+              }
+            }
           }
+          nextEntries.push([k, v]);
+        }
+        if (totalCount > 0) {
+          const out = new URLSearchParams();
+          for (const [k, v] of nextEntries) {
+            out.append(k, v);
+          }
+          return { body: out.toString(), count: totalCount };
         }
       } catch (_) {}
       return { body: rawBody, count: 0 };
     }
 
-    // 2. ChatGPT Web & Claude Web JSON payloads
+    // 2. ChatGPT Web, Claude Web, OpenRouter & Google AI JSON payloads
     try {
       const json = JSON.parse(rawBody);
       let totalCount = 0;
+
+      // Google AI top-level JSON array payloads (e.g. RPC / StreamGenerate array bodies)
+      if (googleAi && Array.isArray(json)) {
+        const res = await scrubNestedGeminiValue(json, 0);
+        if (res.count > 0) {
+          return { body: JSON.stringify(res.val), count: res.count };
+        }
+        return { body: rawBody, count: 0 };
+      }
+
+      // Google AI REST payloads: { contents: [{ parts: [{ text: "..." }] }] }
+      if (googleAi && Array.isArray(json.contents)) {
+        for (const item of json.contents) {
+          if (item && Array.isArray(item.parts)) {
+            for (let i = 0; i < item.parts.length; i++) {
+              const part = item.parts[i];
+              if (part && typeof part.text === "string" && part.text.trim()) {
+                const res = await scrubTextViaBridge(part.text);
+                if (res.ok && res.sanitized_text !== part.text) {
+                  part.text = res.sanitized_text;
+                  mergeTokens(res.token_map);
+                  totalCount += res.redaction_count || 1;
+                }
+              } else if (typeof part === "string" && part.trim()) {
+                const res = await scrubTextViaBridge(part);
+                if (res.ok && res.sanitized_text !== part) {
+                  item.parts[i] = res.sanitized_text;
+                  mergeTokens(res.token_map);
+                  totalCount += res.redaction_count || 1;
+                }
+              }
+            }
+          }
+        }
+      }
 
       // Claude Web: { prompt: "..." }
       // Top-level prompt / message / query / text fields (Claude, Grok, Perplexity, Mistral, Copilot)
@@ -322,11 +475,12 @@
     return { body: rawBody, count: 0 };
   }
 
-  // --- Hook 1: window.fetch (ChatGPT, Claude, modern web clients) ---
+  // --- Hook 1: window.fetch (ChatGPT, Claude, OpenRouter, modern web clients) ---
   const origFetch = window.fetch.bind(window);
   window.fetch = async function ironWardenFetch(input, init) {
+    const isReq = typeof Request !== "undefined" && input instanceof Request;
     const urlStr = typeof input === "string" ? input : input?.url || "";
-    const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const method = (init?.method || (isReq ? input.method : "GET")).toUpperCase();
 
     if (!isTargetPromptUrl(urlStr, method)) {
       return origFetch(input, init);
@@ -337,21 +491,24 @@
     let scrubbedCount = 0;
 
     try {
-      let bodyText = null;
-      if (typeof nextInit?.body === "string") {
-        bodyText = nextInit.body;
-      } else if (input instanceof Request && !nextInit?.body) {
-        bodyText = await input.clone().text();
+      let decoded = null;
+      if (nextInit?.body !== undefined && nextInit?.body !== null) {
+        decoded = decodeUtf8Body(nextInit.body);
+      } else if (isReq && !nextInit?.body) {
+        const buf = await input.clone().arrayBuffer();
+        decoded = decodeUtf8Body(buf);
+        if (decoded) decoded.kind = "string";
       }
 
-      if (typeof bodyText === "string" && bodyText.length > 0) {
-        const result = await scrubPayloadString(bodyText);
+      if (decoded && decoded.text.length > 0) {
+        const result = await scrubPayloadString(decoded.text, urlStr);
         if (result.count > 0) {
           scrubbedCount = result.count;
-          if (input instanceof Request && !init) {
-            nextInput = new Request(input, { body: result.body });
+          const nextBody = encodeBodyLikeOriginal(result.body, decoded.kind);
+          if (isReq && !init) {
+            nextInput = new Request(input, { body: nextBody });
           } else {
-            nextInit = { ...(nextInit || {}), body: result.body };
+            nextInit = { ...(nextInit || {}), body: nextBody };
           }
           postToast(`IronWarden scrubbed ${scrubbedCount} PII item(s) before sending`);
         }
@@ -372,7 +529,7 @@
     return response;
   };
 
-  // --- Hook 2: XMLHttpRequest (Gemini Web StreamGenerate uses XHR) ---
+  // --- Hook 2: XMLHttpRequest (Gemini Web StreamGenerate & WebChannel use XHR) ---
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
 
@@ -384,7 +541,12 @@
 
   XMLHttpRequest.prototype.send = function ironWardenXhrSend(body) {
     const xhr = this;
-    if (!isTargetPromptUrl(xhr.__iwUrl, xhr.__iwMethod) || typeof body !== "string") {
+    if (!isTargetPromptUrl(xhr.__iwUrl, xhr.__iwMethod)) {
+      return origXhrSend.call(xhr, body);
+    }
+
+    const decoded = decodeUtf8Body(body);
+    if (!decoded) {
       return origXhrSend.call(xhr, body);
     }
 
@@ -401,12 +563,14 @@
       });
     }
 
-    scrubPayloadString(body)
+    scrubPayloadString(decoded.text, xhr.__iwUrl)
       .then((result) => {
         if (result.count > 0) {
           postToast(`IronWarden scrubbed ${result.count} PII item(s) before sending`);
+          origXhrSend.call(xhr, encodeBodyLikeOriginal(result.body, decoded.kind));
+          return;
         }
-        origXhrSend.call(xhr, result.body);
+        origXhrSend.call(xhr, body);
       })
       .catch(() => {
         origXhrSend.call(xhr, body);

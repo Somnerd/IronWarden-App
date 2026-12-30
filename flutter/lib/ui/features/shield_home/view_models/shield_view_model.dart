@@ -422,6 +422,7 @@ class ShieldViewModel extends ChangeNotifier {
       }
       _startManagedTimer();
       await _refreshStatusQuietly();
+      await _refreshActiveSystemProxyPac();
       return true;
     } catch (e) {
       _managedError = e.toString();
@@ -451,6 +452,7 @@ class ShieldViewModel extends ChangeNotifier {
         _selectedPreset = updated.policy.lockedPreset!;
       }
       await _refreshStatusQuietly();
+      await _refreshActiveSystemProxyPac();
       return true;
     } catch (e) {
       _managedError = e.toString();
@@ -676,6 +678,24 @@ class ShieldViewModel extends ChangeNotifier {
   void _stopPolling() {
     _pollTimer?.cancel();
     _pollTimer = null;
+  }
+
+  Future<void> _refreshActiveSystemProxyPac() async {
+    if (!_status.running ||
+        !_windowsProxy.systemProxyEnabled ||
+        _status.pacUrl == null ||
+        _status.pacUrl!.isEmpty) {
+      return;
+    }
+    try {
+      _windowsProxy = await _repo.setWindowsSystemProxy(
+        enable: true,
+        pacUrl: _status.pacUrl!,
+        caCertPath: _status.caCertPath,
+      );
+    } catch (_) {
+      // Non-fatal: keep existing proxy state until next toggle/refresh.
+    }
   }
 
   Future<void> _refreshStatusQuietly() async {

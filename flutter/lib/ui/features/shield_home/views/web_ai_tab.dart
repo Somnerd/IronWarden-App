@@ -381,19 +381,97 @@ const String _kPreTlsWebHookJs = r'''
     return out;
   }
 
+  function getUrlHost(url) {
+    try {
+      return new URL(String(url || ''), location.href).hostname.toLowerCase();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function isGoogleAiHost(host) {
+    if (!host) return false;
+    return host.includes('gemini.google.com')
+      || host.includes('aistudio.google.com')
+      || host.includes('notebooklm.google.com')
+      || host.includes('geminiweb-pa.clients6.google.com')
+      || host.includes('alkalimakersuite-pa.clients6.google.com')
+      || host.includes('generativelanguage.googleapis.com');
+  }
+
+  function decodeUtf8Body(body) {
+    if (typeof body === 'string') return { text: body, kind: 'string' };
+    if (body instanceof ArrayBuffer) {
+      try {
+        return { text: new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(body)), kind: 'arraybuffer' };
+      } catch (_) {
+        return null;
+      }
+    }
+    if (ArrayBuffer.isView(body)) {
+      try {
+        const bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), kind: 'view' };
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function encodeBodyLikeOriginal(text, kind) {
+    if (kind === 'string') return text;
+    const encoded = new TextEncoder().encode(text);
+    if (kind === 'arraybuffer') {
+      return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+    }
+    return encoded;
+  }
+
   function isTarget(url, method) {
     if (!method || method.toUpperCase() !== 'POST') return false;
     const u = String(url || '').toLowerCase();
-    if (HOST.includes('chatgpt.com') || HOST.includes('chat.openai.com')) {
+    const targetHost = getUrlHost(url);
+    const isHost = (h) => HOST.includes(h) || targetHost.includes(h);
+    if (isHost('chatgpt.com') || isHost('chat.openai.com')) {
       if (u.includes('/sentinel/') || u.includes('/lat/') || u.includes('/ces/')) return false;
       return u.includes('/backend-api/conversation') || u.includes('/backend-api/f/conversation') || u.includes('/conversation');
     }
-    if (HOST.includes('claude.ai')) {
+    if (isHost('claude.ai')) {
       return u.includes('/completion') || u.includes('/chat_conversations/') || u.includes('/append_message');
     }
-    if (HOST.includes('gemini.google.com')) {
+    if (
+      isHost('geminiweb-pa.clients6.google.com')
+      || isHost('alkalimakersuite-pa.clients6.google.com')
+      || isHost('generativelanguage.googleapis.com')
+    ) {
       if (u.includes('cspreport') || u.includes('/log')) return false;
-      return u.includes('streamgenerate') || u.includes('bardfrontendservice') || u.includes('batchexecute') || u.includes('/_/bardchatui/data/') || u.includes('generatecontent');
+      return u.includes('processsession')
+        || u.includes('streamgenerate')
+        || u.includes('generatecontent')
+        || u.includes('batchexecute')
+        || u.includes('/$rpc/')
+        || u.includes('/v1/')
+        || u.includes('/v1beta/');
+    }
+    if (isHost('gemini.google.com') || isHost('aistudio.google.com') || isHost('notebooklm.google.com')) {
+      if (u.includes('cspreport') || u.includes('/log')) return false;
+      return u.includes('streamgenerate')
+        || u.includes('bardfrontendservice')
+        || u.includes('batchexecute')
+        || u.includes('processsession')
+        || u.includes('/_/bardchatui/data/')
+        || u.includes('generatecontent')
+        || u.includes('/$rpc/')
+        || u.includes('/v1/')
+        || u.includes('/v1beta/');
+    }
+    if (isHost('openrouter.ai')) {
+      return u.includes('/api/v1/chat/completions')
+        || u.includes('/api/frontend/')
+        || u.includes('/completions')
+        || u.includes('/chat')
+        || u.includes('/messages');
     }
     return false;
   }
@@ -438,19 +516,42 @@ const String _kPreTlsWebHookJs = r'''
     return { val, count: 0 };
   }
 
-  async function scrubBody(raw) {
+  async function scrubBody(raw, url) {
     if (typeof raw !== 'string' || !raw.trim()) return { body: raw, count: 0 };
-    if (HOST.includes('gemini.google.com') && raw.includes('f.req=')) {
+    const googleAi = isGoogleAiHost(HOST) || isGoogleAiHost(getUrlHost(url));
+    if (googleAi && (raw.includes('f.req=') || raw.includes('___data__') || /(?:^|&)req\d+_/.test(raw))) {
       try {
         const params = new URLSearchParams(raw);
-        const freq = params.get('f.req');
-        if (freq) {
-          const outer = JSON.parse(freq);
-          const res = await scrubNestedGemini(outer, 0);
-          if (res.count > 0) {
-            params.set('f.req', JSON.stringify(res.val));
-            return { body: params.toString(), count: res.count };
+        const nextEntries = [];
+        let totalCount = 0;
+        for (const [k, v] of params.entries()) {
+          if (k === 'f.req' || k.endsWith('___data__') || /^req\d+_/.test(k)) {
+            const trimmed = v.trim();
+            if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+              try {
+                const outer = JSON.parse(trimmed);
+                const res = await scrubNestedGemini(outer, 0);
+                if (res.count > 0) {
+                  nextEntries.push([k, JSON.stringify(res.val)]);
+                  totalCount += res.count;
+                  continue;
+                }
+              } catch (_) {}
+            } else if (v) {
+              const res = await scrubNestedGemini(v, 0);
+              if (res.count > 0) {
+                nextEntries.push([k, res.val]);
+                totalCount += res.count;
+                continue;
+              }
+            }
           }
+          nextEntries.push([k, v]);
+        }
+        if (totalCount > 0) {
+          const out = new URLSearchParams();
+          for (const [k, v] of nextEntries) out.append(k, v);
+          return { body: out.toString(), count: totalCount };
         }
       } catch (_) {}
       return { body: raw, count: 0 };
@@ -458,6 +559,35 @@ const String _kPreTlsWebHookJs = r'''
     try {
       const json = JSON.parse(raw);
       let count = 0;
+      if (googleAi && Array.isArray(json)) {
+        const res = await scrubNestedGemini(json, 0);
+        if (res.count > 0) return { body: JSON.stringify(res.val), count: res.count };
+        return { body: raw, count: 0 };
+      }
+      if (googleAi && Array.isArray(json.contents)) {
+        for (const item of json.contents) {
+          if (item && Array.isArray(item.parts)) {
+            for (let i = 0; i < item.parts.length; i++) {
+              const part = item.parts[i];
+              if (part && typeof part.text === 'string' && part.text.trim()) {
+                const r = await scrubNative(part.text);
+                if (r.ok && r.sanitized_text !== part.text) {
+                  part.text = r.sanitized_text;
+                  mergeTokens(r.token_map);
+                  count += r.redaction_count || 1;
+                }
+              } else if (typeof part === 'string' && part.trim()) {
+                const r = await scrubNative(part);
+                if (r.ok && r.sanitized_text !== part) {
+                  item.parts[i] = r.sanitized_text;
+                  mergeTokens(r.token_map);
+                  count += r.redaction_count || 1;
+                }
+              }
+            }
+          }
+        }
+      }
       if (typeof json.prompt === 'string' && json.prompt.trim()) {
         const r = await scrubNative(json.prompt);
         if (r.ok && r.sanitized_text !== json.prompt) {
@@ -497,23 +627,30 @@ const String _kPreTlsWebHookJs = r'''
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async function(input, init) {
+    const isReq = typeof Request !== 'undefined' && input instanceof Request;
     const url = typeof input === 'string' ? input : input?.url || '';
-    const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const method = (init?.method || (isReq ? input.method : 'GET')).toUpperCase();
     if (!isTarget(url, method)) return origFetch(input, init);
 
     let nextInput = input;
     let nextInit = init ? { ...init } : undefined;
     try {
-      let bodyText = typeof nextInit?.body === 'string'
-        ? nextInit.body
-        : (input instanceof Request && !nextInit?.body ? await input.clone().text() : null);
-      if (typeof bodyText === 'string' && bodyText.length > 0) {
-        const res = await scrubBody(bodyText);
+      let decoded = null;
+      if (nextInit?.body !== undefined && nextInit?.body !== null) {
+        decoded = decodeUtf8Body(nextInit.body);
+      } else if (isReq && !nextInit?.body) {
+        const buf = await input.clone().arrayBuffer();
+        decoded = decodeUtf8Body(buf);
+        if (decoded) decoded.kind = 'string';
+      }
+      if (decoded && decoded.text.length > 0) {
+        const res = await scrubBody(decoded.text, url);
         if (res.count > 0) {
-          if (input instanceof Request && !init) {
-            nextInput = new Request(input, { body: res.body });
+          const nextBody = encodeBodyLikeOriginal(res.body, decoded.kind);
+          if (isReq && !init) {
+            nextInput = new Request(input, { body: nextBody });
           } else {
-            nextInit = { ...(nextInit || {}), body: res.body };
+            nextInit = { ...(nextInit || {}), body: nextBody };
           }
         }
       }
@@ -561,7 +698,11 @@ const String _kPreTlsWebHookJs = r'''
   };
   XMLHttpRequest.prototype.send = function(body) {
     const xhr = this;
-    if (!isTarget(xhr.__iwU, xhr.__iwM) || typeof body !== 'string') {
+    if (!isTarget(xhr.__iwU, xhr.__iwM)) {
+      return origSend.call(xhr, body);
+    }
+    const decoded = decodeUtf8Body(body);
+    if (!decoded) {
       return origSend.call(xhr, body);
     }
     const d = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText');
@@ -572,7 +713,9 @@ const String _kPreTlsWebHookJs = r'''
         get() { const r = d.get.call(this); return typeof r === 'string' ? restoreStr(r) : r; }
       });
     }
-    scrubBody(body).then((res) => origSend.call(xhr, res.body)).catch(() => origSend.call(xhr, body));
+    scrubBody(decoded.text, xhr.__iwU)
+      .then((res) => origSend.call(xhr, res.count > 0 ? encodeBodyLikeOriginal(res.body, decoded.kind) : body))
+      .catch(() => origSend.call(xhr, body));
   };
 })();
 ''';
